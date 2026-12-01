@@ -21,6 +21,11 @@ need() {  # need <command>
   echo "SKIP $1 not found (a SKIP fails the gate)"; status=1; return 1
 }
 
+if need git; then
+  step "gate-guard tests" bash scripts/gate-guard_test.sh
+  step "gate-guard" bash scripts/gate-guard.sh
+fi
+
 if need go; then
   gofiles=$(git ls-files --cached --others --exclude-standard '*.go')
   if [ -n "$gofiles" ]; then
