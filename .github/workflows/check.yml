@@ -64,6 +64,8 @@ jobs:
           echo "$version" | grep -Eq 'rules_v +9'
 
       - name: Gate
+        env:
+          GATE_GUARD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
           set -o pipefail
           scripts/check.sh | tee "$RUNNER_TEMP/check.out"
