@@ -22,6 +22,11 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      gate_outcome: ${{ steps.gate.outcome }}
+      req_diff_outcome: ${{ steps.req_diff.outcome }}
     steps:
       # actions/checkout v4.2.2
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -60,10 +65,11 @@ jobs:
           set -euo pipefail
           version=$(req --version)
           echo "$version"
-          echo "$version" | grep -Eq 'claim_schema +req\.claim/4'
-          echo "$version" | grep -Eq 'rules_v +9'
+          grep -Eq 'claim_schema +req\.claim/4' <<< "$version"
+          grep -Eq 'rules_v +9' <<< "$version"
 
       - name: Gate
+        id: gate
         env:
           GATE_GUARD_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
@@ -71,12 +77,25 @@ jobs:
           scripts/check.sh | tee "$RUNNER_TEMP/check.out"
 
       - name: Requirements that moved
+        id: req_diff
         if: github.event_name == 'pull_request'
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
           set -o pipefail
           req diff --base "origin/$BASE_REF" --fail-on weakened,removed,reshaped | tee "$RUNNER_TEMP/req-diff.out"
+
+      # actions/upload-artifact v7
+      - name: Upload verification outputs
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: verification-outputs
+          path: |
+            ${{ runner.temp }}/check.out
+            ${{ runner.temp }}/req-diff.out
+          retention-days: 1
+          if-no-files-found: ignore
 
       - name: Check advisory mill config
         id: mill_env
@@ -135,3 +154,100 @@ jobs:
               --phase req-diff \
               --file "$RUNNER_TEMP/req-diff.out" || true
           fi
+
+  publish-artifact:
+    needs: [check]
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      # actions/download-artifact v8
+      - name: Download verification outputs
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: verification-outputs
+          path: ${{ runner.temp }}/verification-outputs
+
+      - name: Render verification-report
+        env:
+          CHECK_RESULT: ${{ needs.check.result }}
+          GATE_OUTCOME: ${{ needs.check.outputs.gate_outcome }}
+          REQ_DIFF_OUTCOME: ${{ needs.check.outputs.req_diff_outcome }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          ansi_re = re.compile(r"\x1b\[[0-9;]*m")
+
+          def read_clean(path: pathlib.Path) -> str | None:
+              if not path.is_file():
+                  return None
+              text = path.read_text(encoding="utf-8", errors="replace")
+              return ansi_re.sub("", text).strip()
+
+          base = pathlib.Path(os.environ["RUNNER_TEMP"]) / "verification-outputs"
+          check_out = read_clean(base / "check.out")
+          req_diff_out = read_clean(base / "req-diff.out")
+
+          check_result = os.environ.get("CHECK_RESULT", "unknown")
+          gate_outcome = os.environ.get("GATE_OUTCOME", "unknown") or "skipped"
+          req_diff_outcome = os.environ.get("REQ_DIFF_OUTCOME", "unknown") or "skipped"
+          head_sha = os.environ.get("HEAD_SHA", "")
+          run_url = os.environ.get("RUN_URL", "")
+
+          verdict = "GREEN" if (check_result == "success" and gate_outcome == "success" and req_diff_outcome in ("success", "skipped")) else "RED"
+
+          lines = [
+              f"# Verification Report — `{verdict}`",
+              "",
+              "| Field | Value |",
+              "|---|---|",
+              f"| **Verdict** | `{verdict}` |",
+              f"| **Commit** | `{head_sha}` |",
+              f"| **Gate (`scripts/check.sh`)** | `{gate_outcome}` |",
+              f"| **Requirements (`req diff`)** | `{req_diff_outcome}` |",
+              f"| **Workflow Run** | [View run]({run_url}) |",
+              "",
+              "## Gate (`scripts/check.sh`)",
+              "",
+          ]
+
+          if check_out is None:
+              lines.append("_No output captured (check job exited before gate step)._")
+          elif check_out == "":
+              lines.append("_Gate produced no output._")
+          else:
+              lines.extend(["```text", check_out, "```"])
+
+          lines.extend(["", "## Requirements that moved (`req diff`)", ""])
+
+          if req_diff_out is None:
+              lines.append("_Not run (gate failed before `req diff`)._")
+          elif req_diff_out == "":
+              lines.append("_No requirements moved._")
+          else:
+              lines.extend(["```text", req_diff_out, "```"])
+
+          out_path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "verification-report.md"
+          out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish verification-report PR artifact
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          gh extension install github/gh-pr-artifact
+          gh pr-artifact publish "$PR_URL" \
+            --name verification-report \
+            --commit "$HEAD_SHA" \
+            --body-file "$RUNNER_TEMP/verification-report.md"
